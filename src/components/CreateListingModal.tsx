@@ -237,13 +237,14 @@ export const CreateListingModal: React.FC<CreateListingModalProps> = ({
     setAdditionalImages((prev) => prev.filter((_, i) => i !== index));
   };
 
-  // Handle local video file upload
+  // Handle local video file upload (capped at 3 MB raw so base64 stays within Vercel's 4.5 MB limit)
   const handleVideoFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
-    if (file.size > 25 * 1024 * 1024) {
-      alert("La taille de la vidéo ne doit pas dépasser 25 Mo.");
+    if (file.size > 3 * 1024 * 1024) {
+      alert("La vidéo ne doit pas dépasser 3 Mo pour l'envoi direct. Pour une vidéo plus longue, utilisez l'onglet « Lien Vidéo ».");
+      e.target.value = "";
       return;
     }
 
@@ -261,30 +262,36 @@ export const CreateListingModal: React.FC<CreateListingModalProps> = ({
       return;
     }
 
+    const priceInEur = Number((Number(price) / listingCurrency.rate).toFixed(2));
+    const payload = {
+      title,
+      description,
+      price: priceInEur,
+      category,
+      location,
+      condition,
+      imageUrl: imagePreview,
+      videoUrl: videoPreview,
+      size: size || "",
+      color: color || "",
+      quantity: Number(quantity) || 1,
+      additionalImages,
+      sellerName,
+      sellerEmail: currentUserEmail,
+      sellerPhone,
+      isSponsored: isProUser ? isSponsored : false,
+      descriptionStyle: isProUser ? descriptionStyle : "normal"
+    };
+
+    const estimatedBytes = new Blob([JSON.stringify(payload)]).size;
+    if (estimatedBytes > 4.2 * 1024 * 1024) {
+      alert("Le poids total des photos/vidéo dépasse la limite autorisée (4 Mo). Réduisez le nombre de photos ou utilisez un lien vidéo externe.");
+      return;
+    }
+
     setLoading(true);
 
     try {
-      const priceInEur = Number((Number(price) / listingCurrency.rate).toFixed(2));
-      const payload = {
-        title,
-        description,
-        price: priceInEur,
-        category,
-        location,
-        condition,
-        imageUrl: imagePreview,
-        videoUrl: videoPreview,
-        size: size || "",
-        color: color || "",
-        quantity: Number(quantity) || 1,
-        additionalImages,
-        sellerName,
-        sellerEmail: currentUserEmail,
-        sellerPhone,
-        isSponsored: isProUser ? isSponsored : false,
-        descriptionStyle: isProUser ? descriptionStyle : "normal"
-      };
-
       await onSubmit(payload);
       onClose();
     } catch (err: any) {
@@ -782,7 +789,7 @@ export const CreateListingModal: React.FC<CreateListingModalProps> = ({
                         className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
                       />
                       <p className={`text-[10px] font-medium ${isDarkMode ? "text-stone-300" : "text-stone-600"}`}>Télécharger fichier vidéo...</p>
-                      <p className="text-[8px] text-stone-400 mt-0.5">MP4, WebM jusqu'à 25Mo</p>
+                      <p className="text-[8px] text-stone-400 mt-0.5">MP4, WebM jusqu'à 3Mo (ou utilisez un lien vidéo)</p>
                     </div>
                     {uploadedVideoBase64 && (
                       <p className="text-[9px] text-emerald-600 flex items-center gap-1 font-mono justify-center">

@@ -904,6 +904,40 @@ function mapChatFromDb(dbChat: any): any {
 const PORT = 3000;
 const UPLOADS_DIR = path.join(localDirname, "uploads");
 
+if (!process.env.VERCEL) {
+  try {
+    fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+  } catch {
+    // Ignore if filesystem is read-only
+  }
+}
+
+/**
+ * Persists a base64 Data URL to disk in UPLOADS_DIR when writable,
+ * falling back to the original Data URL on read-only environments (e.g., Vercel).
+ */
+function persistBase64Media(dataUrl: string, kind: "image" | "video", filePrefix: string): string {
+  if (!dataUrl || typeof dataUrl !== "string") return dataUrl;
+  const pattern = kind === "image" ? /^data:image\/(\w+);base64,/ : /^data:video\/(\w+);base64,/;
+  const match = dataUrl.match(pattern);
+  if (!match) return dataUrl;
+
+  const allowed = kind === "image" ? ALLOWED_IMAGE_EXT : ALLOWED_VIDEO_EXT;
+  const fallbackExt = kind === "image" ? "jpg" : "mp4";
+  const fileExtension = safeMediaExtension(match[1], allowed) ?? fallbackExt;
+  const base64Content = dataUrl.replace(pattern, "");
+  const fileName = `${filePrefix}.${fileExtension}`;
+  const filePath = path.join(UPLOADS_DIR, fileName);
+
+  try {
+    fs.writeFileSync(filePath, Buffer.from(base64Content, "base64"));
+    return `/uploads/${fileName}`;
+  } catch {
+    console.warn(`[Vercel Upload Fallback] Impossible d'écrire ${fileName}. Utilisation de la Data URL base64.`);
+    return dataUrl;
+  }
+}
+
 const app = express();
 
 // Restrict CORS to trusted origins only
@@ -926,32 +960,38 @@ app.use(cors({
   allowedHeaders: ["Content-Type", "Authorization", "X-Requested-With", "X-CSRF-Token", "Accept", "Accept-Version", "Content-Length", "Content-MD5", "Date", "X-Api-Version", "X-User-Email", "x-user-email"]
 }));
 
-let supabaseChecked = false;async function checkSupabaseConnection() {
-  if (supabaseChecked) return;
+let supabaseChecked = false;
+async function checkSupabaseConnection() {
+  if (supabaseChecked && !useLocalDb) return;
   if (!supabaseClient) {
-    console.warn("[Brocante] Client Supabase non initialisé (variables d'environnement manquantes). Fallback local actif.");
+    if (!supabaseChecked) {
+      console.warn("[Brocante] Client Supabase non initialisé (variables d'environnement manquantes). Fallback local actif.");
+    }
     useLocalDb = true;
     supabaseChecked = true;
     return;
   }
   try {
-    const checkPromise = supabaseClient.from("profiles").select("email").limit(1);
+    const checkPromise = supabaseClient.from("listings").select("id").limit(1);
     const timeoutPromise = new Promise((_, reject) =>
-      setTimeout(() => reject(new Error("Supabase connection timeout")), 2500)
+      setTimeout(() => reject(new Error("Supabase connection timeout")), 6000)
     );
     const res: any = await Promise.race([checkPromise, timeoutPromise]);
     if (res?.error) {
-      console.warn("[Brocante] Échec de la connexion Supabase (profiles absent). Fallback local actif.");
+      console.warn("[Brocante] Échec de la connexion Supabase:", res.error.message || res.error);
       useLocalDb = true;
+      if (res.error.code === "PGRST205") {
+        supabaseChecked = true;
+      }
     } else {
       console.log("[Brocante] Connexion à Supabase réussie ! Base de données en ligne active.");
       useLocalDb = false;
+      supabaseChecked = true;
     }
   } catch (err: any) {
-    console.warn("[Brocante] Exception/Timeout lors du test Supabase. Fallback local actif. Erreur :", err.message || err);
+    console.warn("[Brocante] Exception/Timeout lors du test Supabase (nouvel essai au prochain appel). Erreur :", err.message || err);
     useLocalDb = true;
   }
-  supabaseChecked = true;
 }
 
 // Global middleware to lazily verify Supabase connectivity
@@ -1314,76 +1354,20 @@ function start() {
       const sellerEmail = (req as any).user ? (req as any).user.email : (req.headers["x-user-email"] || req.body.sellerEmail || "");
       const finalSellerName = sellerName || (sellerEmail.includes("@") ? sellerEmail.split("@")[0] : "Vendeur");
 
-      const id = Date.now().toString();
-      let finalImageUrl = imageUrl || "https://images.unsplash.com/photo-1540962351504-03099e0a754b?auto=format&fit=crop&q=80&w=800"; // default placeholder
+      const id = crypto.randomUUID();
+      const finalImageUrl = imageUrl
+        ? persistBase64Media(imageUrl, "image", `annonce_${id}`)
+        : "https://images.unsplash.com/photo-1540962351504-03099e0a754b?auto=format&fit=crop&q=80&w=800";
 
-      // Detect and handle base64 image data url
-      if (imageUrl && imageUrl.startsWith("data:image/")) {
-        const match = imageUrl.match(/^data:image\/(\w+);base64,/);
-        if (match) {
-          const fileExtension = safeMediaExtension(match[1], ALLOWED_IMAGE_EXT);
-          const base64Content = imageUrl.replace(/^data:image\/\w+;base64,/, "");
+      const finalVideoUrl = videoUrl
+        ? persistBase64Media(videoUrl, "video", `video_${id}`)
+        : "";
 
-          const fileName = `annonce_${id}.${fileExtension ?? "jpg"}`;
-          const filePath = path.join(UPLOADS_DIR, fileName);
-
-          try {
-            fs.writeFileSync(filePath, Buffer.from(base64Content, "base64"));
-            finalImageUrl = `/uploads/${fileName}`;
-          } catch (err) {
-            console.warn("[Vercel Upload Fallback] Impossible d'écrire l'image principale. Utilisation de la Data URL base64.");
-            finalImageUrl = imageUrl;
-          }
-        }
-      }
-
-      let finalVideoUrl = videoUrl || "";
-
-      // Detect and handle base64 video data url
-      if (videoUrl && videoUrl.startsWith("data:video/")) {
-        const match = videoUrl.match(/^data:video\/(\w+);base64,/);
-        if (match) {
-          const fileExtension = safeMediaExtension(match[1], ALLOWED_VIDEO_EXT);
-          const base64Content = videoUrl.replace(/^data:video\/\w+;base64,/, "");
-
-          const fileName = `video_${id}.${fileExtension ?? "mp4"}`;
-          const filePath = path.join(UPLOADS_DIR, fileName);
-
-          try {
-            fs.writeFileSync(filePath, Buffer.from(base64Content, "base64"));
-            finalVideoUrl = `/uploads/${fileName}`;
-          } catch (err) {
-            console.warn("[Vercel Upload Fallback] Impossible d'écrire la vidéo. Utilisation de la Data URL base64.");
-            finalVideoUrl = videoUrl;
-          }
-        }
-      }
-
-      // Convert any base64 multiple images inside additionalImages
-      let finalAdditionalImages: string[] = [];
-      if (additionalImages && Array.isArray(additionalImages)) {
-        finalAdditionalImages = additionalImages.map((imgUrl: string, idx: number) => {
-          if (imgUrl && imgUrl.startsWith("data:image/")) {
-            const match = imgUrl.match(/^data:image\/(\w+);base64,/);
-            if (match) {
-              const fileExtension = safeMediaExtension(match[1], ALLOWED_IMAGE_EXT);
-              const base64Content = imgUrl.replace(/^data:image\/\w+;base64,/, "");
-
-              const fileName = `annonce_${id}_extra_${idx}.${fileExtension ?? "jpg"}`;
-              const filePath = path.join(UPLOADS_DIR, fileName);
-
-              try {
-                fs.writeFileSync(filePath, Buffer.from(base64Content, "base64"));
-                return `/uploads/${fileName}`;
-              } catch (err) {
-                console.warn("[Vercel Upload Fallback] Impossible d'écrire l'image additionnelle " + idx + ". Utilisation de la Data URL.");
-                return imgUrl;
-              }
-            }
-          }
-          return imgUrl;
-        });
-      }
+      const finalAdditionalImages: string[] = Array.isArray(additionalImages)
+        ? additionalImages.map((imgUrl: string, idx: number) =>
+            persistBase64Media(imgUrl, "image", `annonce_${id}_extra_${idx}`)
+          )
+        : [];
 
       const newListing = {
         id,
@@ -1409,48 +1393,60 @@ function start() {
 
       const dbListing = mapListingToDb(newListing);
 
-      // Attempt primary saving to Supabase if active
-      if (!useLocalDb && supabaseClient) {
-        try {
-          const cleanEmail = sellerEmail.toLowerCase().trim();
-          if (cleanEmail) {
-            // Auto-upsert profile in public.profiles to satisfy Foreign Key Constraint seller_email REFERENCES profiles(email)
-            const { error: profErr } = await supabaseClient
-              .from("profiles")
-              .upsert({
-                email: cleanEmail,
-                name: finalSellerName
-              }, { onConflict: "email" });
-            if (profErr) {
-              console.warn("[Supabase Profiles Auto-Upsert Warning]:", profErr.message);
-            }
-          }
-
-          const { data: supaData, error: supaErr } = await supabaseClient
-            .from("listings")
-            .insert([dbListing])
-            .select()
-            .single();
-
-          if (!supaErr && supaData) {
-            // Keep local DB cache in sync
-            const db = readLocalDb();
-            if (!db.listings) db.listings = [];
-            db.listings.unshift(mapListingFromDb(supaData));
-            writeLocalDb(db);
-
-            console.log(`[Supabase Listing Saved] ID: ${id} | Title: ${title}`);
-            res.status(201).json(mapListingFromDb(supaData));
-            return;
-          } else if (supaErr) {
-            console.error("[Supabase Listing Insert Error]:", supaErr.message);
-          }
-        } catch (supErr: any) {
-          console.error("[Supabase Listing Insert Exception]:", supErr.message || supErr);
-        }
+      if (useLocalDb && supabaseClient && process.env.VERCEL) {
+        res.status(503).json({
+          error: "Connexion à Supabase indisponible sur le serveur. Veuillez réessayer dans quelques instants."
+        });
+        return;
       }
 
-      // Local DB fallback saving (if useLocalDb is true or if Supabase write returned error)
+      // Attempt primary saving to Supabase if active
+      if (!useLocalDb && supabaseClient) {
+        const cleanEmail = sellerEmail.toLowerCase().trim();
+        if (cleanEmail) {
+          // Auto-upsert profile in public.profiles to satisfy Foreign Key Constraint seller_email REFERENCES profiles(email)
+          const { error: profErr } = await supabaseClient
+            .from("profiles")
+            .upsert({
+              email: cleanEmail,
+              name: finalSellerName
+            }, { onConflict: "email" });
+          if (profErr) {
+            console.warn("[Supabase Profiles Auto-Upsert Warning]:", profErr.message);
+          }
+        }
+
+        const { data: supaData, error: supaErr } = await supabaseClient
+          .from("listings")
+          .insert([dbListing])
+          .select()
+          .single();
+
+        if (supaErr || !supaData) {
+          console.error("[Supabase Listing Insert Error]:", supaErr?.code, supaErr?.message, supaErr?.details);
+          const isClientConstraint = ["22P02", "23502", "23503", "23505"].includes(String(supaErr?.code || ""));
+          res.status(isClientConstraint ? 400 : 500).json({
+            error: `Impossible d'enregistrer l'annonce dans Supabase : ${supaErr?.message || "erreur inconnue."}`
+          });
+          return;
+        }
+
+        // Keep local DB cache in sync (non-blocking if read-only)
+        try {
+          const db = readLocalDb();
+          if (!db.listings) db.listings = [];
+          db.listings.unshift(mapListingFromDb(supaData));
+          writeLocalDb(db);
+        } catch {
+          // Ignore local cache write errors on read-only environments
+        }
+
+        console.log(`[Supabase Listing Saved] ID: ${id} | Title: ${title}`);
+        res.status(201).json(mapListingFromDb(supaData));
+        return;
+      }
+
+      // Local DB mode (only when Supabase is not configured / local fallback active)
       const db = readLocalDb();
       if (!db.listings) db.listings = [];
       db.listings.unshift(dbListing);
@@ -1524,28 +1520,10 @@ function start() {
       const buyerEmail = (req as any).user ? (req as any).user.email : (req.headers["x-user-email"] || req.body.buyerEmail || "");
       const finalBuyerName = buyerName || (buyerEmail.includes("@") ? buyerEmail.split("@")[0] : "Acheteur");
 
-      const id = `demand_${Date.now()}`;
-      let finalImageUrl = image_url || "https://images.unsplash.com/photo-1540962351504-03099e0a754b?auto=format&fit=crop&q=80&w=800"; // default fallback placeholder
-
-      // Detect and handle base64 image data url
-      if (image_url && image_url.startsWith("data:image/")) {
-        const match = image_url.match(/^data:image\/(\w+);base64,/);
-        if (match) {
-          const fileExtension = match[1];
-          const base64Content = image_url.replace(/^data:image\/\w+;base64,/, "");
-          const safeExt = safeMediaExtension(match[1], ALLOWED_IMAGE_EXT);
-          const fileName = `demande_${id}.${safeExt ?? "jpg"}`;
-          const filePath = path.join(UPLOADS_DIR, fileName);
-
-          try {
-            fs.writeFileSync(filePath, Buffer.from(base64Content, "base64"));
-            finalImageUrl = `/uploads/${fileName}`;
-          } catch (err) {
-            console.warn("[Vercel Upload Fallback] Impossible d'écrire l'image de la demande. Utilisation de la Data URL.");
-            finalImageUrl = image_url;
-          }
-        }
-      }
+      const id = `demand_${crypto.randomUUID()}`;
+      const finalImageUrl = image_url
+        ? persistBase64Media(image_url, "image", `demande_${id}`)
+        : "https://images.unsplash.com/photo-1540962351504-03099e0a754b?auto=format&fit=crop&q=80&w=800";
 
       const newDemand = {
         id,
@@ -1564,42 +1542,53 @@ function start() {
 
       const dbDemand = mapDemandToDb(newDemand);
 
-      // Attempt primary saving to Supabase if active
-      if (!useLocalDb && supabaseClient) {
-        try {
-          const cleanEmail = buyerEmail.toLowerCase().trim();
-          if (cleanEmail) {
-            await supabaseClient
-              .from("profiles")
-              .upsert({
-                email: cleanEmail,
-                name: finalBuyerName
-              }, { onConflict: "email" });
-          }
-
-          const { data: supaData, error: supaErr } = await supabaseClient
-            .from("demands")
-            .insert([dbDemand])
-            .select()
-            .single();
-
-          if (!supaErr && supaData) {
-            const db = readLocalDb();
-            if (!db.demands) db.demands = [];
-            db.demands.unshift(mapDemandFromDb(supaData));
-            writeLocalDb(db);
-
-            res.status(201).json(mapDemandFromDb(supaData));
-            return;
-          } else if (supaErr) {
-            console.error("[Supabase Demand Insert Error]:", supaErr.message);
-          }
-        } catch (supErr: any) {
-          console.error("[Supabase Demand Insert Exception]:", supErr.message || supErr);
-        }
+      if (useLocalDb && supabaseClient && process.env.VERCEL) {
+        res.status(503).json({
+          error: "Connexion à Supabase indisponible sur le serveur. Veuillez réessayer dans quelques instants."
+        });
+        return;
       }
 
-      // Local DB fallback
+      // Attempt primary saving to Supabase if active
+      if (!useLocalDb && supabaseClient) {
+        const cleanEmail = buyerEmail.toLowerCase().trim();
+        if (cleanEmail) {
+          await supabaseClient
+            .from("profiles")
+            .upsert({
+              email: cleanEmail,
+              name: finalBuyerName
+            }, { onConflict: "email" });
+        }
+
+        const { data: supaData, error: supaErr } = await supabaseClient
+          .from("demands")
+          .insert([dbDemand])
+          .select()
+          .single();
+
+        if (supaErr || !supaData) {
+          console.error("[Supabase Demand Insert Error]:", supaErr?.code, supaErr?.message);
+          res.status(500).json({
+            error: `Impossible d'enregistrer la demande dans Supabase : ${supaErr?.message || "erreur inconnue."}`
+          });
+          return;
+        }
+
+        try {
+          const db = readLocalDb();
+          if (!db.demands) db.demands = [];
+          db.demands.unshift(mapDemandFromDb(supaData));
+          writeLocalDb(db);
+        } catch {
+          // Ignore local cache write errors on read-only environments
+        }
+
+        res.status(201).json(mapDemandFromDb(supaData));
+        return;
+      }
+
+      // Local DB mode (only when Supabase is not configured)
       const db = readLocalDb();
       if (!db.demands) db.demands = [];
       db.demands.unshift(dbDemand);
@@ -1667,8 +1656,8 @@ function start() {
       const updates: any = { is_sold: newIsSold };
 
       if (!newIsSold) {
-        updates.buyer_email = "";
-        updates.buyer_name = "";
+        updates.buyer_email = null;
+        updates.buyer_name = null;
         updates.buyer_confirmed = false;
         updates.seller_confirmed = false;
         if (listing.quantity !== undefined && listing.quantity <= 0) {
@@ -1716,8 +1705,8 @@ function start() {
           // Decrement quantity of original item
           await supabase.from("listings").update({
             quantity: qty - reqQty,
-            buyer_email: "",
-            buyer_name: "",
+            buyer_email: null,
+            buyer_name: null,
             buyer_confirmed: false,
             seller_confirmed: false,
             requested_quantity: null
@@ -1750,8 +1739,8 @@ function start() {
           await supabase.from("listings").update({
             is_sold: true,
             quantity: 0,
-            buyer_email: "",
-            buyer_name: "",
+            buyer_email: null,
+            buyer_name: null,
             buyer_confirmed: false,
             seller_confirmed: false,
             requested_quantity: null
@@ -1828,8 +1817,8 @@ function start() {
           // We have an active buyer and we had multiple quantities!
           await supabase.from("listings").update({
             quantity: qty - requestedQuantityVal,
-            buyer_email: "",
-            buyer_name: "",
+            buyer_email: null,
+            buyer_name: null,
             buyer_confirmed: false,
             seller_confirmed: false,
             requested_quantity: null
@@ -1862,8 +1851,8 @@ function start() {
           await supabase.from("listings").update({
             is_sold: true,
             quantity: 0,
-            buyer_email: "",
-            buyer_name: "",
+            buyer_email: null,
+            buyer_name: null,
             buyer_confirmed: false,
             seller_confirmed: false,
             requested_quantity: null
@@ -1966,32 +1955,13 @@ function start() {
       }
 
       let finalImageUrl = imageUrl || listing.imageUrl;
-      // Handle base64 replacement if uploaded new image
       if (imageUrl && imageUrl.startsWith("data:image/") && imageUrl !== listing.imageUrl) {
-        const match = imageUrl.match(/^data:image\/(\w+);base64,/);
-        if (match) {
-          const fileExtension = match[1];
-          const base64Content = imageUrl.replace(/^data:image\/\w+;base64,/, "");
-          const safeExt = safeMediaExtension(match[1], ALLOWED_IMAGE_EXT);
-          const fileName = `annonce_edit_${id}_${Date.now()}.${safeExt ?? "jpg"}`;
-          const filePath = path.join(UPLOADS_DIR, fileName);
-          fs.writeFileSync(filePath, Buffer.from(base64Content, "base64"));
-          finalImageUrl = `/uploads/${fileName}`;
-        }
+        finalImageUrl = persistBase64Media(imageUrl, "image", `annonce_edit_${id}_${Date.now()}`);
       }
 
       let finalVideoUrl = videoUrl !== undefined ? videoUrl : listing.videoUrl;
       if (videoUrl && videoUrl.startsWith("data:video/") && videoUrl !== listing.videoUrl) {
-        const match = videoUrl.match(/^data:video\/(\w+);base64,/);
-        if (match) {
-          const fileExtension = match[1];
-          const base64Content = videoUrl.replace(/^data:video\/\w+;base64,/, "");
-          const safeExt = safeMediaExtension(match[1], ALLOWED_VIDEO_EXT);
-          const fileName = `video_edit_${id}_${Date.now()}.${safeExt ?? "mp4"}`;
-          const filePath = path.join(UPLOADS_DIR, fileName);
-          fs.writeFileSync(filePath, Buffer.from(base64Content, "base64"));
-          finalVideoUrl = `/uploads/${fileName}`;
-        }
+        finalVideoUrl = persistBase64Media(videoUrl, "video", `video_edit_${id}_${Date.now()}`);
       }
 
       const updatedFields = {

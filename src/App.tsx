@@ -824,10 +824,20 @@ export default function App() {
       if (res.ok) {
         await fetchListings();
       } else {
-        let errText = "Erreur lors de la création de l'annonce.";
+        let errText =
+          res.status === 413
+            ? "Le fichier envoyé est trop volumineux (limite ~4 Mo). Réduisez vos images ou utilisez un lien vidéo."
+            : "Erreur lors de la création de l'annonce.";
         try {
-          const errData = await res.json();
-          if (errData?.error) errText = errData.error;
+          const raw = await res.text();
+          if (raw) {
+            try {
+              const errData = JSON.parse(raw);
+              if (errData?.error) errText = errData.error;
+            } catch {
+              if (res.status !== 413) errText = raw;
+            }
+          }
         } catch {}
         throw new Error(errText);
       }

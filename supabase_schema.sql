@@ -13,6 +13,12 @@ CREATE TABLE IF NOT EXISTS public.profiles (
     created_at TIMESTAMP WITH TIME ZONE DEFAULT timezone('utc'::text, now()) NOT NULL
 );
 
+-- Migration idempotente si public.profiles existait déjà sans ces colonnes
+ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS password TEXT;
+ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS pref_notif_announcements BOOLEAN DEFAULT true;
+ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS is_pro BOOLEAN DEFAULT false;
+ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS pro_expires_at TIMESTAMP WITH TIME ZONE;
+
 -- Enable Row Level Security (RLS) for profiles
 -- ⚠️ La colonne password ne doit JAMAIS être lisible via l'API publique
 ALTER TABLE public.profiles ENABLE ROW LEVEL SECURITY;
@@ -63,7 +69,7 @@ DELETE FROM public.profiles WHERE email IN (
 
 -- 2. Create listings table (annonces de vente)
 CREATE TABLE IF NOT EXISTS public.listings (
-    id TEXT PRIMARY KEY,
+    id TEXT PRIMARY KEY DEFAULT gen_random_uuid()::text,
     title TEXT NOT NULL,
     description TEXT,
     price NUMERIC NOT NULL,
@@ -88,6 +94,9 @@ CREATE TABLE IF NOT EXISTS public.listings (
     seller_confirmed BOOLEAN DEFAULT false,
     requested_quantity INTEGER DEFAULT 1
 );
+
+-- Assure un ID généré par défaut si l'application ne le fournit pas
+ALTER TABLE public.listings ALTER COLUMN id SET DEFAULT gen_random_uuid()::text;
 
 -- Enable Row Level Security (RLS) for listings
 ALTER TABLE public.listings ENABLE ROW LEVEL SECURITY;
